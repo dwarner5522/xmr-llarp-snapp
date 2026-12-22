@@ -1,0 +1,13 @@
+Package: xmr-llarp-snapp
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: dwarner5522 <dwarner5522@users.noreply.github.com>
+Section: net
+Priority: optional
+Homepage: https://github.com/dwarner5522/xmr-llarp-snapp
+Depends: python3 (>= 3.9), nftables, geoip-database, ca-certificates, adduser
+Description: XMR LLARP SNApp server for a VPS
+ Hosts a website or any TCP service on a .loki address of the XMR LLARP network.
+ While the site has visitors it mines Monero (RandomX) for the network's service
+ nodes, on up to half of the CPU by default, and pauses when there's no traffic.
+ Nothing is mined before the operator agrees to it in "xmr-snapp setup".

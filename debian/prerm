@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl disable --now xmr-llarp-snapp.service >/dev/null 2>&1 || true
+    fi
+    sh /usr/lib/xmr-llarp-snapp/firewall.sh close || true
+fi
+exit 0

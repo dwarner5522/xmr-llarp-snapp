@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""xmr-snapp: host a service on a .loki address of the XMR LLARP network.
+
+  sudo xmr-snapp setup          answer a few questions, then start hosting
+  sudo xmr-snapp id             this server's ID, for the snodes that let it in
+  sudo xmr-snapp status         is it online? is it mining? what's published
+  sudo xmr-snapp address        the .loki address
+  sudo xmr-snapp publish 80=127.0.0.1:8080     pass port 80 to a local program
+  sudo xmr-snapp unpublish 80
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from xmrsnapp import __version__, cpu, server  # noqa: E402
+from xmrsnapp.settings import DEFAULTS, MIN_SNODES, SettingsError, data_dir, load, parse_publish  # noqa: E402
+from xmrclient.bootstrap import BootstrapError, bdecode, import_file  # noqa: E402
+from xmrclient.ledger import LedgerError, leases_view  # noqa: E402
+from xmrclient.net import snode_address  # noqa: E402
+
+UNIT = "xmr-llarp-snapp"
+CONSENT = ("While your site has visitors, this server mines Monero (RandomX) on up to {cpu} % of its CPU, and it "
+           "pauses after {idle} minutes without traffic. The reward goes to the network's service nodes, not to "
+           "you. Your site stays online either way. Many VPS providers forbid mining or limit sustained CPU use: "
+           "check your provider's terms first.")
+LET_IN = """This server's ID: {id}
+Each snode in `edges` has to let it in without a lease. Its operator runs, on the snode:
+  sudo xmr-snode router exempt {id}      (VPS package)
+  xmr-snodectl leases exempt {id}        (from source)
+or adds the ID on the Umbrel app's page, under Mining gateway."""
+WELCOME = """<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>It works</title>
+<body style="font:18px/1.5 system-ui;max-width:34em;margin:4em auto;padding:0 1em">
+<h1>This SNApp is online</h1>
+<p>Replace this page, or publish your own program with <code>xmr-snapp publish 80=127.0.0.1:8080</code>.</p>
+"""
+
+
+class CliError(Exception):
+    pass
+
+
+def color(code, t):
+    return f"\033[{code}m{t}\033[0m" if sys.stdout.isatty() else t
+
+
+def rate(h):
+    return f"{h / 1000:.2f} kH/s" if h >= 1000 else f"{h:.0f} H/s"
+
+
+def has_systemd():
+    return Path("/run/systemd/system").is_dir() and data_dir() == Path("/var/lib/xmr-llarp-snapp")
+
+
+def systemctl(*args):
+    if not has_systemd():
+        raise CliError("systemd isn't managing this copy; use `xmr-snapp run`")
+    if subprocess.run(["systemctl", *args]).returncode:
+        raise CliError(f"systemctl {' '.join(args)} failed")
+
+
+def give_to_service(home):
+    """Root ran the command, but the service's user has to read (and own) the files."""
+    if os.geteuid() != 0:
+        return
+    st = home.stat()
+    for p in [home / "settings.json", home / "bootstrap", *(home / "bootstrap").glob("*"), home / "snapp.key", home / "identity.key",
+              home / "www", *(home / "www").rglob("*")]:
+        if p.exists() and not p.is_symlink():
+            os.chown(p, st.st_uid, st.st_gid)
+
+
+def save(s):
+    s.save()
+    give_to_service(s.home)
+
+
+def running_status(home):
+    try:
+        st = json.loads((home / "status.json").read_text())
+    except (OSError, ValueError):
+        return None, {}
+    return st.get("state") not in ("failed", "stopped") and time.time() - st.get("updated", 0) < 30, st
+
+
+def ask(prompt, default=""):
+    try:
+        return input(f"{prompt}{f' [{default}]' if default else ''}: ").strip() or default
+    except EOFError:
+        raise CliError("no answer: give the options on the command line (xmr-snapp setup --help)") from None
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_setup(a, s):
+    percent = a.cpu or s["cpu_percent"]
+    s.set("cpu_percent", percent)
+    if a.idle:
+        s.set("idle_minutes", a.idle)
+    print(textwrap.fill(CONSENT.format(cpu=percent, idle=s["idle_minutes"]), 78) + "\n")
+    if not a.agree_to_mine and not s["consent"]:
+        if ask("Type 'yes' to agree").lower() != "yes":
+            print("Nothing changed.")
+            return 1
+    s["consent"] = True
+
+    mode = cpu.pick_mode(s["mode"])
+    print(f"{cpu.cpus()} CPU(s), {cpu.memory_available() / 2**30:.1f} GB of memory free: {cpu.threads_for(percent)} mining "
+          f"thread(s), {mode} mode")
+    if mode == "light":
+        print(color(33, "Warning: fast mode needs about 2.8 GB of free memory. Light mode is about 10x slower and "
+                        "earns the snodes very little."))
+
+    s.set("ledger_rpc", a.ledger or ask("Ledger node (host:26667)", s["ledger_rpc"]))
+    view = leases_view(s["ledger_rpc"])
+    print(f"Ledger {view['chain_id']}: {len(view['snodes'])} snode(s)")
+
+    if len(view["snodes"]) < MIN_SNODES:
+        print(color(33, f"Warning: .loki addresses need at least {MIN_SNODES} active snodes on the ledger. Until then the "
+                        "server runs, but nobody can open its address."))
+
+    known = {snode_address(x["snode"]) for x in view["snodes"]}
+    edges = a.edge or ([] if s["edges"] else
+                       ask("Snodes that let this server in (.snode addresses, separated by spaces)").replace(",", " ").split())
+    if edges:
+        s.set("edges", [e.strip().lower() for e in edges])
+    if not s["edges"]:
+        raise CliError("at least one snode has to let this server in: --edge NAME.snode")
+    for e in s["edges"]:
+        if e not in known:
+            print(color(33, f"Warning: {e} isn't an active snode on the ledger."))
+
+    files = a.bootstrap or ([] if s["bootstrap"] else [ask("Bootstrap file (.signed)")])
+    if files:
+        copies = []
+        for f in files:
+            copy, addresses = import_file(f, s.home)
+            print(f"Bootstrap: {', '.join(addresses)}")
+            copies.append(str(copy))
+        s.set("bootstrap", copies)
+
+    if a.publish:
+        s.set("publish", a.publish)
+    elif not s["publish"]:
+        www = s.home / "www"
+        www.mkdir(exist_ok=True)
+        if not any(www.iterdir()):
+            (www / "index.html").write_text(WELCOME)
+            os.chmod(www / "index.html", 0o644)
+        s.set("publish", [f"80={www}"])
+    save(s)
+    print("Publishing: " + ", ".join(s["publish"]))
+    if has_systemd() and not a.no_start:
+        systemctl("enable", "--quiet", UNIT)
+        systemctl("restart", UNIT)
+        for _ in range(30):  # llarpd makes the ID at its first start
+            if server.server_id(s.home):
+                break
+            time.sleep(1)
+        print("\nStarted. `sudo xmr-snapp status` says when it's online.")
+    pubkey = server.server_id(s.home)
+    print("\n" + (LET_IN.format(id=pubkey) if pubkey else "After the first start, `sudo xmr-snapp id` shows the ID "
+                                                          "the snodes have to let in."))
+    return 0
+
+
+def cmd_id(a, s):
+    pubkey = server.server_id(s.home)
+    if not pubkey:
+        raise CliError("no ID yet: llarpd makes it at the first start")
+    print(pubkey)
+    if sys.stdout.isatty():
+        print("\n" + LET_IN.format(id=pubkey))
+
+
+def cmd_status(a, s):
+    running, st = running_status(s.home)
+    if a.json:
+        print(json.dumps({**st, "running": bool(running)}, indent=2))
+        return 0
+    if not running:
+        print(color(31, "offline") + " (the server isn't running)")
+        if st.get("problem"):
+            print(f"  last problem: {st['problem']}")
+        return 1
+    m, c = st.get("miner") or {}, st.get("cpu") or {}
+    if (st.get("snodes") or MIN_SNODES) < MIN_SNODES:
+        print(color(31, "not reachable") + f": the network has {st['snodes']} active snode(s), and .loki addresses need "
+              f"at least {MIN_SNODES}")
+    elif st.get("online"):
+        print(color(32, "online") + ": " + (st.get("address") or "address not known yet"))
+    else:
+        print(color(33, "not online yet") + ": no way into the network. Do the snodes below let this ID in?")
+        print(f"  ID {st.get('id')}")
+        for e in st.get("edges") or []:
+            print(f"  edge {e}")
+    if st.get("address") and not st.get("online"):
+        print(f"  address {st['address']}")
+    for p in st.get("published") or []:
+        print(f"  port {p['port']} -> {p['target'] or 'the program listening on it'}")
+    for port, e in (st.get("publish_errors") or {}).items():
+        print(color(31, f"  port {port} isn't published: {e}"))
+    if not m.get("wanted"):
+        last = m.get("last_visit")
+        print("  mining: paused, no visitors" + (f" since {time.strftime('%Y-%m-%d %H:%M', time.localtime(last))}" if last else " yet"))
+    elif m.get("hashrate_10s"):
+        print(f"  mining {rate(m.get('hashrate_60s') or m['hashrate_10s'])}, {c.get('threads')} thread(s), at most "
+              f"{c.get('percent')} % of {c.get('cpus')} CPU(s), {m.get('mode')} mode; pauses after {m.get('idle_minutes')} min "
+              "without traffic")
+    else:
+        print("  mining: starting" + ("" if m.get("running") else " (reaching a gateway)"))
+    if st.get("problem"):
+        print(color(31, f"  problem: {st['problem']}"))
+    return 0
+
+
+def cmd_address(a, s):
+    try:
+        print((s.home / "address").read_text().strip())
+    except OSError:
+        raise CliError("no address yet: llarpd makes it at the first start") from None
+
+
+def cmd_publish(a, s):
+    entry = parse_publish(a.entry)
+    if entry[1] == "folder" and entry[2].startswith(("/home/", "/root/")):
+        raise CliError("the service can't read home folders: use a folder such as /srv/www or /var/www")
+    s.set("publish", [e for e in s["publish"] if parse_publish(e)[0] != entry[0]] + [a.entry])
+    save(s)
+    print("Published: " + ", ".join(s["publish"]) + " (a running server picks it up in a few seconds)")
+
+
+def cmd_unpublish(a, s):
+    left = [e for e in s["publish"] if parse_publish(e)[0] != a.port]
+    if len(left) == len(s["publish"]):
+        raise CliError(f"port {a.port} isn't published")
+    s.set("publish", left)
+    save(s)
+    print("Published: " + (", ".join(left) or "nothing"))
+
+
+def cmd_config(a, s):
+    if a.key is None:
+        for k in DEFAULTS:
+            print(f"{k} = {json.dumps(s[k])}")
+    elif a.key not in DEFAULTS:
+        raise SettingsError(f"unknown setting {a.key}")
+    elif a.value is None:
+        print(json.dumps(s[a.key]))
+    elif a.key in ("consent", "bootstrap", "publish"):
+        raise CliError(f"use `xmr-snapp {'publish' if a.key == 'publish' else 'setup'}` for this")
+    else:
+        s.set(a.key, a.value)
+        save(s)
+        print(f"{a.key} = {json.dumps(s[a.key])} (applies after `sudo xmr-snapp restart`)")
+
+
+def cmd_key(a, s):
+    key = s.home / "snapp.key"
+    if a.action == "export":
+        if not key.is_file():
+            raise CliError("there's no key yet: llarpd makes it at the first start")
+        fd = os.open(a.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(key.read_bytes())
+        print(f"Saved to {a.file}. Whoever has this file can take over the .loki address: keep it private.")
+        return
+    data = Path(a.file).read_bytes()
+    try:
+        ok = isinstance(bdecode(data)[0], dict) and b"s" in bdecode(data)[0]
+    except (ValueError, IndexError):
+        ok = False
+    if not ok:
+        raise CliError(f"{a.file} isn't a SNApp key")
+    if running_status(s.home)[0]:
+        raise CliError("stop the server first: sudo xmr-snapp stop")
+    if key.exists():
+        old = key.with_name(f"snapp.key.{int(time.time())}")
+        key.rename(old)
+        print(f"The previous key is now {old}")
+    fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    (s.home / "address").unlink(missing_ok=True)
+    give_to_service(s.home)
+    print("Key imported: the server has that address from its next start.")
+
+
+def cmd_logs(a, s):
+    if a.what == "service" and has_systemd():
+        cmd = ["journalctl", "-u", UNIT, "-n", str(a.lines)] + (["-f"] if a.follow else [])
+    else:
+        f = s.home / f"{a.what}.log"
+        if not f.exists():
+            raise CliError(f"no {f}")
+        cmd = [shutil.which("tail") or "tail", "-n", str(a.lines), *(["-F"] if a.follow else []), str(f)]
+    try:
+        return subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="xmr-snapp", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=__version__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("setup", help="set up the server and start it (safe to run again)")
+    p.add_argument("--ledger", help="a ledger node's RPC, host:26667")
+    p.add_argument("--bootstrap", action="append", help="a snode's .signed file (repeatable)")
+    p.add_argument("--publish", action="append", metavar="PORT=TARGET",
+                   help="PORT=/folder, PORT=HOST:PORT or PORT=direct (repeatable); default: a folder of web pages")
+    p.add_argument("--edge", action="append", metavar="NAME.snode", help="a snode that lets this server in without a lease "
+                   "(repeatable: with two or more, one can fail)")
+    p.add_argument("--idle", type=int, metavar="MINUTES", help="pause mining after this long without traffic (default 10)")
+    p.add_argument("--cpu", type=int, metavar="PERCENT", help="mining's share of the CPU (default 50)")
+    p.add_argument("--agree-to-mine", action="store_true", help="agree without being asked")
+    p.add_argument("--no-start", action="store_true")
+    sub.add_parser("id", help="this server's ID, for the snodes that let it in")
+    p = sub.add_parser("status", help="is it online, and what is it doing")
+    p.add_argument("--json", action="store_true")
+    sub.add_parser("address", help="print the .loki address")
+    p = sub.add_parser("publish", help="publish a port on the .loki address")
+    p.add_argument("entry", metavar="PORT=TARGET", help="PORT=/folder, PORT=HOST:PORT or PORT=direct")
+    p = sub.add_parser("unpublish")
+    p.add_argument("port", type=int)
+    p = sub.add_parser("config", help="show or change settings")
+    p.add_argument("key", nargs="?")
+    p.add_argument("value", nargs="?")
+    p = sub.add_parser("key", help="back up or restore the key behind the .loki address")
+    p.add_argument("action", choices=["export", "import"])
+    p.add_argument("file")
+    p = sub.add_parser("logs")
+    p.add_argument("what", nargs="?", default="service", choices=["service", "router", "miner"])
+    p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("-n", "--lines", type=int, default=50)
+    for c in ("start", "stop", "restart"):
+        sub.add_parser(c)
+    sub.add_parser("run", help="run in the foreground (what the systemd service does)")
+    a = ap.parse_args()
+
+    os.umask(0o077)
+    try:
+        if a.cmd == "run":
+            return server.main()
+        if a.cmd in ("start", "stop", "restart"):
+            systemctl(a.cmd, UNIT)
+            return 0
+        s = load()
+        return globals()[f"cmd_{a.cmd}"](a, s) or 0
+    except PermissionError as e:
+        print(f"error: {e.filename or e}: permission denied; use sudo", file=sys.stderr)
+    except (CliError, SettingsError, LedgerError, BootstrapError, OSError) as e:
+        print(color(31, f"error: {e}"), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

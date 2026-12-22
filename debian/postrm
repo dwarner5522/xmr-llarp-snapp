@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+# purge deletes the data, including the key behind the .loki address
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/xmr-llarp-snapp
+    if getent passwd xmr-llarp-snapp >/dev/null; then deluser --system xmr-llarp-snapp >/dev/null 2>&1 || true; fi
+    if getent group xmr-llarp-snapp >/dev/null; then delgroup --system xmr-llarp-snapp >/dev/null 2>&1 || true; fi
+fi
+exit 0

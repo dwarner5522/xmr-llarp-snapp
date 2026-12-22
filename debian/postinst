@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if ! getent group xmr-llarp-snapp >/dev/null; then addgroup --system xmr-llarp-snapp >/dev/null; fi
+    if ! getent passwd xmr-llarp-snapp >/dev/null; then
+        adduser --system --ingroup xmr-llarp-snapp --home /var/lib/xmr-llarp-snapp --no-create-home \
+            --shell /usr/sbin/nologin --gecos "XMR LLARP SNApp server" xmr-llarp-snapp >/dev/null
+    fi
+    install -d -o xmr-llarp-snapp -g xmr-llarp-snapp -m 700 /var/lib/xmr-llarp-snapp
+    if [ -z "$2" ]; then sh /usr/lib/xmr-llarp-snapp/firewall.sh open || true; fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null || true
+        systemctl try-restart xmr-llarp-snapp.service >/dev/null 2>&1 || true
+    fi
+    if [ -z "$2" ]; then
+        echo
+        echo "XMR LLARP SNApp server installed. Nothing runs, and nothing is mined, until you set it up:"
+        echo "  sudo xmr-snapp setup"
+    fi
+fi
+exit 0

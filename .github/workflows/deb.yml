@@ -1,0 +1,97 @@
+name: Package
+
+# Builds xmr-llarp-snapp_<version>_<arch>.deb on native amd64 and arm64 runners and
+# test-installs it on Debian 12/13 and Ubuntu 22.04/24.04. A v* tag makes a release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tests
+      - id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF#refs/tags/v}"; else v="0.0.0~dev.${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          target: out
+          build-args: VERSION=${{ steps.version.outputs.version }}
+          outputs: type=local,dest=dist
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist/*.deb
+          retention-days: 7
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        image: ["debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04"]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist
+      - name: Install in ${{ matrix.image }}
+        run: |
+          docker run --rm --cap-add NET_ADMIN -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" bash -euxc '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -q
+            apt-get install -y -q /dist/*.deb
+            app=/usr/lib/xmr-llarp-snapp
+            ! ldd $app/bin/* | grep "not found"
+            $app/bin/llarpd --version
+            $app/bin/xmr-llarp-miner --self-test
+            xmr-snapp --version
+            xmr-snapp config cpu_percent | grep -x 50
+            ! xmr-snapp run
+            # the filter works with the service user and only the capabilities of its unit
+            setpriv --reuid=xmr-llarp-snapp --regid=xmr-llarp-snapp --init-groups \
+              --inh-caps=+net_admin,+net_bind_service --ambient-caps=+net_admin,+net_bind_service \
+              python3 -c "import sys; sys.path.insert(0, \"$app\"); from xmrsnapp import firewall as f; f.apply(\"xmrsnapp0\", [80]); f.remove()"
+            apt-get purge -y -q xmr-llarp-snapp
+            test ! -e /var/lib/xmr-llarp-snapp
+          '
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: deb-*
+          merge-multiple: true
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.deb > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --prerelease --title "XMR LLARP SNApp server ${GITHUB_REF_NAME#v}" \
+            --notes "Debian/Ubuntu packages for hosting a service on a .loki address. It mines only while the site has visitors. Development release, GPL-3.0-only. See README.md." \
+            *.deb SHA256SUMS
