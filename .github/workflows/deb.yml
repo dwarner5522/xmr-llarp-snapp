@@ -20,7 +20,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -m unittest discover -s tests
+      # as root: the runners don't let other users make the firewall test's network namespace
+      - run: sudo python3 -m unittest discover -s tests
       - id: version
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF#refs/tags/v}"; else v="0.0.0~dev.${GITHUB_SHA::7}"; fi
