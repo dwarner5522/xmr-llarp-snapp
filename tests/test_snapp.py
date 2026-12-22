@@ -111,7 +111,8 @@ class FirewallTests(unittest.TestCase):
                 "print(s.run(['nft', 'list', 'ruleset'], capture_output=True, text=True).stdout)\n"
                 "f.remove(); assert not s.run(['nft', 'list', 'ruleset'], capture_output=True, text=True).stdout")
         env = {**os.environ, "PATH": os.environ["PATH"] + ":/usr/sbin:/sbin"}
-        p = subprocess.run(["unshare", "-Urn", sys.executable, "-c", code, str(ROOT)], capture_output=True, text=True, env=env)
+        # real root needs no user namespace (in one, it couldn't read a checkout another user owns)
+        p = subprocess.run(["unshare", "-n" if os.geteuid() == 0 else "-Urn", sys.executable, "-c", code, str(ROOT)], capture_output=True, text=True, env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.count("chain input"), 1)
         self.assertNotIn("dport", p.stdout)
